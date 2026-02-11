@@ -1,0 +1,23 @@
+# Cowrie SSH Honeypot - User Database
+# Format: username:uid:password
+# Use * for any password, ! to deny all
+
+# Common default credentials (honeypot will accept these)
+root:0:root
+root:0:admin
+root:0:password
+root:0:123456
+root:0:toor
+admin:1000:admin
+admin:1000:password
+admin:1000:123456
+user:1001:user
+user:1001:password
+guest:1002:guest
+test:1003:test
+ubuntu:1004:ubuntu
+pi:1005:raspberry
+
+# Catch-all (accept any password for these users)
+root:0:*
+admin:1000:*

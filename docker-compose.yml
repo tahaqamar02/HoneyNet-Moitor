@@ -1,0 +1,269 @@
+version: '3.8'
+
+# ============================================================================
+# DISTRIBUTED HONEYPOT NETWORK
+# Docker Compose Configuration
+# ============================================================================
+# 
+# Services:
+#   - redis: Message queue for attack logs (Redis Streams)
+#   - mongodb: Database for attacks, IOCs, patterns, threat scores
+#   - load_balancer: Intelligent load balancer distributing attacks
+#   - backend: REST API for dashboard
+#   - collector: Parallel log processor (Redis → MongoDB)
+#   - analyzer: Threat analysis engine
+#   - dashboard: React frontend
+#
+# Usage:
+#   docker-compose up -d          # Start all services
+#   docker-compose logs -f        # View logs
+#   docker-compose down           # Stop all services
+#   docker-compose ps             # Check status
+#
+# ============================================================================
+
+services:
+  # ==========================================================================
+  # Infrastructure Services
+  # ==========================================================================
+  
+  redis:
+    image: redis:7-alpine
+    container_name: honeypot-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - honeypot-network
+
+  mongodb:
+    image: mongo:7
+    container_name: honeypot-mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    environment:
+      MONGO_INITDB_DATABASE: honeypot_db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - honeypot-network
+
+  # ==========================================================================
+  # Load Balancer Service
+  # ==========================================================================
+  
+  load_balancer:
+    build:
+      context: ./load_balancer
+      dockerfile: Dockerfile
+    container_name: honeypot-load-balancer
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_STREAM=attack_logs
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - honeypot-network
+
+  # ==========================================================================
+  # Backend API Service
+  # ==========================================================================
+  
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: honeypot-backend
+    ports:
+      - "8001:8001"
+    environment:
+      - MONGO_URI=mongodb://mongodb:27017
+      - MONGO_DB_NAME=honeypot_db
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - honeypot-network
+
+  # ==========================================================================
+  # Collector Service (Parallel Log Processing)
+  # ==========================================================================
+  
+  collector:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: honeypot-collector
+    command: python collector.py
+    environment:
+      - MONGO_URI=mongodb://mongodb:27017
+      - MONGO_DB_NAME=honeypot_db
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_STREAM=attack_logs
+      - CONSUMER_GROUP=collectors
+      - NUM_WORKERS=4
+      - BATCH_SIZE=100
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - honeypot-network
+
+  # ==========================================================================
+  # Analyzer Service (Threat Analysis)
+  # ==========================================================================
+  
+  analyzer:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: honeypot-analyzer
+    command: python analyzer.py
+    environment:
+      - MONGO_URI=mongodb://mongodb:27017
+      - MONGO_DB_NAME=honeypot_db
+      - ANALYSIS_INTERVAL=60
+      - NUM_ANALYSIS_WORKERS=4
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      collector:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - honeypot-network
+
+  # ==========================================================================
+  # Dashboard Service (React Frontend)
+  # ==========================================================================
+  
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: honeypot-dashboard
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    networks:
+      - honeypot-network
+
+  # ==========================================================================
+  # Honeypot Services
+  # ==========================================================================
+  
+  # SSH Honeypot 1 (Cowrie)
+  honeypot-ssh-1:
+    build:
+      context: ./honeypots/cowrie
+      dockerfile: Dockerfile
+    container_name: honeypot-ssh-1
+    ports:
+      - "2222:2222"
+    environment:
+      - LOAD_BALANCER_URL=http://load_balancer:8000/api/balance
+    depends_on:
+      - load_balancer
+    networks:
+      - honeypot-network
+
+  # SSH Honeypot 2 (Cowrie)
+  honeypot-ssh-2:
+    build:
+      context: ./honeypots/cowrie
+      dockerfile: Dockerfile
+    container_name: honeypot-ssh-2
+    ports:
+      - "2223:2222"
+    environment:
+      - LOAD_BALANCER_URL=http://load_balancer:8000/api/balance
+    depends_on:
+      - load_balancer
+    networks:
+      - honeypot-network
+
+  # HTTP Honeypot 1 (Dionaea)
+  honeypot-http-1:
+    build:
+      context: ./honeypots/dionaea
+      dockerfile: Dockerfile
+    container_name: honeypot-http-1
+    ports:
+      - "8080:80"
+    environment:
+      - LOAD_BALANCER_URL=http://load_balancer:8000/api/balance
+    depends_on:
+      - load_balancer
+    networks:
+      - honeypot-network
+
+  # HTTP Honeypot 2 (Dionaea)
+  honeypot-http-2:
+    build:
+      context: ./honeypots/dionaea
+      dockerfile: Dockerfile
+    container_name: honeypot-http-2
+    ports:
+      - "8081:80"
+    environment:
+      - LOAD_BALANCER_URL=http://load_balancer:8000/api/balance
+    depends_on:
+      - load_balancer
+    networks:
+      - honeypot-network
+
+# ============================================================================
+# Networks
+# ============================================================================
+
+networks:
+  honeypot-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+# ============================================================================
+# Volumes
+# ============================================================================
+
+volumes:
+  redis_data:
+    driver: local
+  mongo_data:
+    driver: local
